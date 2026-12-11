@@ -2153,6 +2153,7 @@ class MusicBot(discord.Client):
                          max_messages=None)
         self._background_tasks: set[asyncio.Task] = set()
         self._exporter_task: asyncio.Task | None = None
+        self._afk_watchdog_task: asyncio.Task | None = None
         self._panel_view: MusicPanel | None = None
         self._synced_guilds: set[int] = set()
         self.tree = discord.app_commands.CommandTree(self)
@@ -2549,6 +2550,13 @@ class MusicBot(discord.Client):
         if not getattr(self, '_queue_restored', False):
             self._queue_restored = True
             self._restore_persistent_queue()
+        # Watchdog AFK: sapu room kosong yang event voice_state_update-nya
+        # terlewat (mis. manusia terakhir keluar saat bot masih connecting).
+        if self._afk_watchdog_task is None or self._afk_watchdog_task.done():
+            try:
+                self._afk_watchdog_task = asyncio.get_running_loop().create_task(self._afk_watchdog())
+            except RuntimeError:
+                self._afk_watchdog_task = None
         dump_runtime_state(self)
         guild_list = [f'{getattr(g, "name", "unknown")} ({getattr(g, "id", None)})' for g in self.guilds]
         log.info('Bot login sebagai %s (ID: %s). Terhubung ke %d server: %s',
@@ -4262,6 +4270,66 @@ class MusicBot(discord.Client):
             raise
         except Exception as exc:
             log.info('Prefetch dilewati (diekstraksi ulang saat giliran): %s', exc)
+
+    def _arm_afk_if_empty(self, guild: discord.Guild) -> bool:
+        """Pasang timer AFK bila bot ada di voice channel tanpa pendengar manusia.
+
+        Timer AFK sebelumnya hanya dipasang dari on_voice_state_update dan
+        _advance_loop. Dua jalur itu bisa terlewat: semua manusia keluar saat
+        bot masih connecting (event datang ketika vc.channel belum ada sehingga
+        handler return lebih awal), event hilang saat gateway resume, atau bot
+        masuk room yang sudah kosong. Tanpa timer, bot tertahan di room kosong
+        selamanya. Helper ini dipanggil watchdog periodik agar kondisi itu
+        selalu terdeteksi ulang.
+        """
+        gid = getattr(guild, 'id', None)
+        if not gid:
+            return False
+        if getattr(self, '_stopping', False) or self.is_closed():
+            return False
+        vc = getattr(guild, 'voice_client', None)
+        if not vc or not getattr(vc, 'is_connected', lambda: False)() or not getattr(vc, 'channel', None):
+            return False
+        raw_members = getattr(vc.channel, 'members', None)
+        if not isinstance(raw_members, (list, tuple)):
+            return False
+        if any(not getattr(m, 'bot', False) for m in raw_members):
+            return False
+        state = self.states.get(gid) or self.states.setdefault(gid, QueueState())
+        if state.afk_task and not state.afk_task.done():
+            return False
+        timeout = get_afk_timeout()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        try:
+            state.afk_task = state.empty_task = loop.create_task(
+                self._afk_disconnect(guild, state.generation, timeout)
+            )
+        except RuntimeError:
+            return False
+        log.info('Room kosong terdeteksi tanpa event (watchdog), timer AFK %s detik dipasang di guild %s',
+                 int(timeout), getattr(guild, 'name', gid))
+        return True
+
+    async def _afk_watchdog(self, interval: float = 30.0) -> None:
+        """Sapu berkala: pasang timer AFK untuk room kosong yang lolos dari event."""
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                if getattr(self, '_stopping', False) or self.is_closed():
+                    return
+                for guild in list(self.guilds):
+                    try:
+                        if self._arm_afk_if_empty(guild):
+                            dump_runtime_state(self)
+                    except Exception as exc:
+                        log.debug('AFK watchdog lewati guild %s: %s', getattr(guild, 'id', None), exc)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning('AFK watchdog error: %s', exc)
 
     def _schedule_idle(self, guild: discord.Guild, generation: int) -> None:
         gid = getattr(guild, 'id', None)
