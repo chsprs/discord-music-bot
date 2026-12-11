@@ -1,6 +1,7 @@
 import asyncio
 import atexit
 from collections import deque
+import contextlib
 import json
 import os
 import shutil
@@ -2306,6 +2307,98 @@ class AFKGuardTests(unittest.TestCase):
                 self.assertFalse(state.afk_paused)
                 vc.resume.assert_called_once()
                 mock_refresh.assert_awaited_once_with(state)
+                self.assertEqual(mock_dump.call_count, 1)
+
+        asyncio.run(run_test())
+
+
+class AFKWatchdogTests(unittest.TestCase):
+    """Watchdog AFK: room kosong yang event-nya terlewat tetap keluar otomatis."""
+
+    def _bot(self):
+        bot = MusicBot()
+        bot._connection.user = MagicMock(id=999)
+        return bot
+
+    def _guild(self, gid=777001, members=None, connected=True):
+        guild = MagicMock(id=gid, name='GuildWatchdog')
+        vc = MagicMock()
+        vc.is_connected.return_value = connected
+        channel = MagicMock()
+        channel.members = [MagicMock(bot=True, id=999)] if members is None else members
+        vc.channel = channel
+        guild.voice_client = vc
+        return guild
+
+    def test_watchdog_arms_timer_when_room_empty_without_event(self):
+        """Tanpa event voice_state_update, watchdog memasang timer AFK sendiri."""
+        bot = self._bot()
+        guild = self._guild()
+
+        async def run_test():
+            self.assertTrue(bot._arm_afk_if_empty(guild))
+            state = bot.states[guild.id]
+            self.assertIsNotNone(state.afk_task)
+            self.assertFalse(state.afk_task.done())
+            state.afk_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await state.afk_task
+
+        asyncio.run(run_test())
+
+    def test_watchdog_skips_when_human_present(self):
+        bot = self._bot()
+        guild = self._guild(members=[MagicMock(bot=True, id=999), MagicMock(bot=False, id=123)])
+
+        async def run_test():
+            self.assertFalse(bot._arm_afk_if_empty(guild))
+            self.assertIsNone(bot.states.get(guild.id).afk_task if guild.id in bot.states else None)
+
+        asyncio.run(run_test())
+
+    def test_watchdog_skips_when_not_connected(self):
+        bot = self._bot()
+        guild = self._guild()
+        guild.voice_client = None
+
+        async def run_test():
+            self.assertFalse(bot._arm_afk_if_empty(guild))
+
+        asyncio.run(run_test())
+
+    def test_watchdog_no_duplicate_timer(self):
+        bot = self._bot()
+        guild = self._guild()
+        state = QueueState()
+        mock_task = MagicMock()
+        mock_task.done.return_value = False
+        state.afk_task = state.empty_task = mock_task
+        bot.states[guild.id] = state
+
+        async def run_test():
+            self.assertFalse(bot._arm_afk_if_empty(guild))
+            self.assertIs(state.afk_task, mock_task)
+
+        asyncio.run(run_test())
+
+    def test_watchdog_loop_arms_each_iteration(self):
+        bot = self._bot()
+        guild = self._guild()
+        ticks = []
+
+        async def fake_sleep(_seconds):
+            if ticks:
+                raise asyncio.CancelledError
+            ticks.append(1)
+
+        async def run_test():
+            with patch('bot.asyncio.sleep', new=fake_sleep), \
+                 patch.object(MusicBot, 'guilds', new_callable=PropertyMock, return_value=[guild]), \
+                 patch.object(bot, '_arm_afk_if_empty', return_value=True) as mock_arm, \
+                 patch('bot.dump_runtime_state') as mock_dump:
+                with self.assertRaises(asyncio.CancelledError):
+                    await bot._afk_watchdog(interval=0.01)
+                mock_arm.assert_called_once()
                 self.assertEqual(mock_dump.call_count, 1)
 
         asyncio.run(run_test())
